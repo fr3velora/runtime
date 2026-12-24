@@ -1,0 +1,148 @@
+name: Extract ZIP & Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cari & ekstrak ZIP (jika ada)
+        id: extract
+        run: |
+          set -euo pipefail
+          ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2- || true)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "Tidak ada .zip di root — lanjut ke build."
+            echo "HAS_ZIP=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
+          echo "HAS_ZIP=true" >> "$GITHUB_OUTPUT"
+          rm -rf .extracted && mkdir -p .extracted
+          unzip -o "$ZIP_FILE" -d .extracted
+          ls -la .extracted
+
+      - name: Timpa isi repo dengan hasil ekstrak
+        if: steps.extract.outputs.HAS_ZIP == 'true'
+        run: |
+          set -euo pipefail
+          for item in * .[!.]*; do
+            case "$item" in
+              .git|.github|.extracted|"$ZIP_FILE"|README.md|.|..) continue ;;
+            esac
+            rm -rf -- "$item"
+          done
+          shopt -s dotglob
+          cp -a .extracted/* .
+          find . -name ".DS_Store" -delete 2>/dev/null || true
+          rm -rf .extracted
+          ls -la
+
+      - name: Commit & push hasil ekstrak
+        if: steps.extract.outputs.HAS_ZIP == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan — skip commit."
+            exit 0
+          fi
+          git commit -m "chore: ekstrak ZIP terbaru ($ZIP_FILE)"
+          git push || {
+            echo "Push gagal — coba rebase lalu push ulang."
+            git pull --rebase --autostash
+            git push
+          }
+
+      - name: Validasi struktur project
+        run: |
+          set -euo pipefail
+          [ -f "./gradlew" ] || { echo "::error::gradlew tidak ditemukan. Pastikan ZIP berisi project Gradle di root."; exit 1; }
+          [ -d "./app" ]     || { echo "::error::folder app/ tidak ditemukan."; exit 1; }
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Build Release APK (unsigned)
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Rename APK dengan tanggal
+        run: |
+          set -euo pipefail
+          DATE=$(TZ=Asia/Jakarta date +%Y-%m-%d)
+          mkdir -p dist/debug dist/release
+          for f in app/build/outputs/apk/debug/*.apk; do
+            [ -e "$f" ] || continue
+            cp "$f" "dist/debug/fr3velora-debug-${DATE}.apk"
+          done
+          for f in app/build/outputs/apk/release/*.apk; do
+            [ -e "$f" ] || continue
+            cp "$f" "dist/release/fr3velora-release-${DATE}.apk"
+          done
+          echo "DATE=$DATE" >> "$GITHUB_ENV"
+          ls -la dist/debug dist/release
+
+      - name: Upload Debug APK (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: fr3velora-debug
+          path: dist/debug/*.apk
+          retention-days: 14
+
+      - name: Upload Release APK (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: fr3velora-release
+          path: dist/release/*.apk
+          retention-days: 14
+
+      - name: Upload APK ke GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          TAG="apk-${DATE}"
+
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Membuat release baru: $TAG"
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --title "APK Build ${DATE}" \
+              --notes "Build APK tanggal ${DATE}" \
+              --latest
+          else
+            echo "Release $TAG sudah ada — akan ditimpa APK-nya."
+          fi
+
+          for f in dist/debug/*.apk dist/release/*.apk; do
+            [ -e "$f" ] || continue
+            echo "Upload: $(basename "$f") ($(du -h "$f" | cut -f1))"
+            gh release upload "$TAG" "$f" --repo "$REPO" --clobber
+          done
