@@ -90,6 +90,7 @@ jobs:
           set -euo pipefail
           [ -f "./gradlew" ] || { echo "::error::gradlew tidak ada"; exit 1; }
           [ -d "./app" ]     || { echo "::error::app/ tidak ada"; exit 1; }
+          [ -d "./plugin" ]  && echo "plugin/ ada — ikut di-build" || echo "plugin/ tidak ada — skip"
 
       - name: Set up JDK 17
         if: steps.check_src.outputs.IS_SOURCE == 'true'
@@ -106,17 +107,19 @@ jobs:
         if: steps.check_src.outputs.IS_SOURCE == 'true'
         run: chmod +x ./gradlew
 
-      - name: Build Debug APK
+      - name: Build Debug APK + plugin.dex
         if: steps.check_src.outputs.IS_SOURCE == 'true'
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: ./gradlew :app:assembleDebug :plugin:pluginDex --no-daemon --stacktrace
 
-      - name: Build core-classes.jar
+      - name: Build core-classes.jar (app + plugin)
         if: steps.check_src.outputs.IS_SOURCE == 'true'
         run: |
           set -euo pipefail
           mkdir -p /tmp/coreclasses
           [ -d app/build/tmp/kotlin-classes/debug ] && cp -r app/build/tmp/kotlin-classes/debug/. /tmp/coreclasses/
           [ -d app/build/intermediates/javac/debug/classes ] && cp -r app/build/intermediates/javac/debug/classes/. /tmp/coreclasses/
+          [ -d plugin/build/tmp/kotlin-classes/debug ] && cp -r plugin/build/tmp/kotlin-classes/debug/. /tmp/coreclasses/
+          [ -d plugin/build/intermediates/javac/debug/classes ] && cp -r plugin/build/intermediates/javac/debug/classes/. /tmp/coreclasses/
           [ -z "$(ls -A /tmp/coreclasses)" ] && { echo "::error::core-classes kosong"; exit 1; }
           (cd /tmp/coreclasses && jar cf /tmp/core-classes.jar .)
           ls -lh /tmp/core-classes.jar
@@ -131,6 +134,22 @@ jobs:
           gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
             gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "Runtime assets $TAG" --latest
           gh release upload "$TAG" /tmp/core-classes.jar --repo "$REPO" --clobber
+
+      - name: Upload plugin.dex → v1.0.0
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DEX=$(find plugin/build -name 'plugin.dex' -type f | head -n1 || true)
+          if [ -z "$DEX" ]; then
+            echo "::notice::plugin.dex tidak ada — skip"
+            exit 0
+          fi
+          REPO="${GITHUB_REPOSITORY}"; TAG="v1.0.0"
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "Runtime assets $TAG" --latest
+          gh release upload "$TAG" "$DEX" --repo "$REPO" --clobber
 
       - name: Siapkan APK final
         if: steps.check_src.outputs.IS_SOURCE == 'true'
