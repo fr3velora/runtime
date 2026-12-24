@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       mirror_deps:
-        description: "Mirror JDK/Kotlin/R8/Android/Compose ke release deps-v1"
+        description: "Mirror JDK/Kotlin/R8/Android/Compose ke release v1.0.0"
         required: false
         default: false
         type: boolean
@@ -21,7 +21,7 @@ jobs:
   upload:
     if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: write
 
@@ -31,7 +31,6 @@ jobs:
       CORE_CLASSES_NAME: core-classes.jar
 
       RELEASE_TAG: v1.0.0
-      DEPS_TAG: deps-v1
 
       ROOTFS_SHA256: 048055788089289357db1314c171a9a91bf2bd1170a57708c57efde2099a9189
       CLOUDFLARED_SHA256: abe54a006acf9faf2d19ee9d953cb0d0804e92f59c5382a162e57b84d086f56f
@@ -65,7 +64,6 @@ jobs:
           set -euo pipefail
           rm -rf .extracted .runtime-assets
           mkdir -p .extracted .runtime-assets
-
           unzip -q -o "$ZIP_FILE" -d .extracted
 
           FOUND=0
@@ -81,26 +79,19 @@ jobs:
           done
 
           if [ "$FOUND" -eq 0 ]; then
-            echo "::notice::ZIP tidak berisi aset runtime — skip upload aset (mungkin ZIP source app)."
+            echo "::notice::ZIP tidak berisi aset runtime."
             echo "HAS_RUNTIME=false" >> "$GITHUB_OUTPUT"
           else
             echo "HAS_RUNTIME=true" >> "$GITHUB_OUTPUT"
           fi
-
           ls -la .runtime-assets
 
-      - name: Pastikan rootfs & cloudflared ada jika diproses
+      - name: Pastikan rootfs & cloudflared ada
         if: steps.find.outputs.HAS_ZIP == 'true' && steps.scan.outputs.HAS_RUNTIME == 'true'
         run: |
           set -euo pipefail
-          if [ ! -f ".runtime-assets/$ROOTFS_NAME" ]; then
-            echo "::error::ZIP tidak berisi $ROOTFS_NAME, padahal ada aset runtime lain."
-            exit 1
-          fi
-          if [ ! -f ".runtime-assets/$CLOUDFLARED_NAME" ]; then
-            echo "::error::ZIP tidak berisi $CLOUDFLARED_NAME, padahal ada aset runtime lain."
-            exit 1
-          fi
+          [ -f ".runtime-assets/$ROOTFS_NAME" ] || { echo "::error::$ROOTFS_NAME tidak ada"; exit 1; }
+          [ -f ".runtime-assets/$CLOUDFLARED_NAME" ] || { echo "::error::$CLOUDFLARED_NAME tidak ada"; exit 1; }
 
       - name: Verifikasi SHA-256
         if: steps.find.outputs.HAS_ZIP == 'true' && steps.scan.outputs.HAS_RUNTIME == 'true'
@@ -112,12 +103,12 @@ jobs:
             [ -z "$expected" ] && { echo "SKIP: $file (hash kosong)"; return 0; }
             local actual
             actual=$(sha256sum "$file" | awk '{print $1}')
-            if [ "$actual" != "$expected" ]; then
-              echo "::error::SHA-256 tidak cocok untuk $file"
+            [ "$actual" = "$expected" ] || {
+              echo "::error::SHA-256 mismatch $file"
               echo "  expected: $expected"
               echo "  actual  : $actual"
               exit 1
-            fi
+            }
             echo "OK: $(basename "$file") — $actual"
           }
           check ".runtime-assets/$ROOTFS_NAME"       "$ROOTFS_SHA256"
@@ -132,21 +123,12 @@ jobs:
           set -euo pipefail
           REPO="${GITHUB_REPOSITORY}"
           TAG="${RELEASE_TAG}"
-
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "Release '$TAG' belum ada — membuat baru."
-            gh release create "$TAG" \
-              --repo "$REPO" \
-              --title "$TAG" \
-              --notes "Runtime assets $TAG" \
-              --latest
-          else
-            echo "Release '$TAG' sudah ada — aset akan ditimpa."
+            gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "Runtime assets $TAG" --latest
           fi
-
           for NAME in "$ROOTFS_NAME" "$CLOUDFLARED_NAME" "$CORE_CLASSES_NAME"; do
             f=".runtime-assets/$NAME"
-            [ -f "$f" ] || { echo "SKIP: $NAME tidak ada"; continue; }
+            [ -f "$f" ] || { echo "SKIP: $NAME"; continue; }
             echo "Upload: $NAME ($(du -h "$f" | cut -f1))"
             gh release upload "$TAG" "$f" --repo "$REPO" --clobber
           done
@@ -155,113 +137,120 @@ jobs:
         if: steps.find.outputs.HAS_ZIP == 'true'
         run: rm -rf .extracted .runtime-assets
 
-      - name: Hapus ZIP & bersihkan folder releases dari repo
+      - name: Hapus ZIP & folder releases
         if: steps.find.outputs.HAS_ZIP == 'true'
         run: |
           set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git fetch origin main
           git reset --hard origin/main
-
           rm -f "$ZIP_FILE"
           rm -rf releases
-
           git add -A
           if git diff --cached --quiet; then
-            echo "Tidak ada perubahan — skip commit."
-            exit 0
+            echo "Tidak ada perubahan — skip commit."; exit 0
           fi
-
-          git commit -m "chore: hapus ZIP & folder releases setelah upload runtime assets ($ZIP_FILE)"
-
+          git commit -m "chore: hapus ZIP & folder releases ($ZIP_FILE)"
           for attempt in 1 2 3; do
-            if git push; then
-              echo "Push berhasil pada percobaan $attempt."
-              exit 0
-            fi
-            echo "Push gagal (percobaan $attempt) — rebase ulang dari remote …"
+            if git push; then echo "Push berhasil."; exit 0; fi
             git fetch origin main
-            git rebase origin/main || {
-              git rebase --abort || true
-              git merge --strategy-option theirs --no-edit origin/main || true
-            }
+            git rebase origin/main || { git rebase --abort || true; git merge --strategy-option theirs --no-edit origin/main || true; }
           done
+          echo "::error::Push gagal setelah 3 percobaan."; exit 1
 
-          echo "::error::Push gagal setelah 3 percobaan."
-          exit 1
-
-      - name: Mirror external deps ke release deps-v1
+      - name: Mirror external deps ke release v1.0.0
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.mirror_deps == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          set -x
           REPO="${GITHUB_REPOSITORY}"
-          TAG="${DEPS_TAG}"
-          mkdir -p /tmp/deps
-          cd /tmp/deps
+          TAG="${RELEASE_TAG}"
+          WORKDIR="/tmp/deps"
+          mkdir -p "$WORKDIR"
+          cd "$WORKDIR"
 
+          echo "::group::Ensure release $TAG"
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --repo "$REPO" \
-              --title "Runtime Deps $TAG" \
-              --notes "Mirrored external deps for FR3VELORA runtime (JDK, Kotlin, R8, Android SDK, Compose)."
+            gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "Runtime assets $TAG" --latest
           fi
+          echo "::endgroup::"
 
           existing() {
             gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true
           }
 
           download_and_upload() {
-            local name="$1" url="$2"
-            if existing | grep -qx "$name"; then
-              echo "SKIP $name (sudah ada)"; return 0
-            fi
+            local name="$1" url="$2" fallback="${3:-}"
+            if existing | grep -qx "$name"; then echo "SKIP $name"; return 0; fi
             echo "==> Mirror $name ← $url"
-            curl -fsSL -o "$name" "$url"
+            if ! curl -fsSL --retry 3 --retry-delay 3 -o "$name" "$url"; then
+              if [ -n "$fallback" ]; then
+                echo "==> Fallback $name ← $fallback"
+                if ! curl -fsSL --retry 3 --retry-delay 3 -o "$name" "$fallback"; then
+                  echo "::error::Gagal unduh $name"; rm -f "$name"; return 1
+                fi
+              else
+                echo "::error::Gagal unduh $name"; rm -f "$name"; return 1
+              fi
+            fi
+            local size; size=$(stat -c%s "$name" 2>/dev/null || echo 0)
+            if [ "$size" -lt 100 ]; then
+              echo "::error::$name terlalu kecil ($size bytes)"; rm -f "$name"; return 1
+            fi
+            echo "    size: $size bytes"
             gh release upload "$TAG" "$name" --repo "$REPO" --clobber
             rm -f "$name"
           }
 
-          download_and_upload "jdk17-musl-aarch64.tar.gz" \
-            "https://download.bell-sw.com/java/17.0.18+10/bellsoft-jdk17.0.18+10-linux-aarch64-musl.tar.gz"
-
-          download_and_upload "kotlin-compiler-2.0.21.zip" \
-            "https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip"
-
-          download_and_upload "r8-8.7.18.jar" \
-            "https://dl.google.com/android/maven2/com/android/tools/r8/8.7.18/r8-8.7.18.jar"
-
-          download_and_upload "kotlin-compose-compiler-plugin-2.0.21.jar" \
-            "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compose-compiler-plugin/2.0.21/kotlin-compose-compiler-plugin-2.0.21.jar"
-
-          download_and_upload "platform-34.zip" \
-            "https://dl.google.com/android/repository/platform-34_r02.zip"
-
-          download_and_upload "kotlinx-coroutines-core-jvm-1.9.0.jar" \
-            "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.9.0/kotlinx-coroutines-core-jvm-1.9.0.jar"
-
-          download_and_upload "annotation-1.9.1.jar" \
-            "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.9.1/annotation-1.9.1.jar"
-
           mirror_aar_jar() {
             local jar_name="$1" group="$2" artifact="$3" version="$4"
-            if existing | grep -qx "$jar_name"; then
-              echo "SKIP $jar_name (sudah ada)"; return 0
-            fi
+            if existing | grep -qx "$jar_name"; then echo "SKIP $jar_name"; return 0; fi
             local base="${group//.//}"
             local url="https://dl.google.com/dl/android/maven2/${base}/${artifact}/${version}/${artifact}-${version}.aar"
-            local aar="/tmp/deps/${jar_name}.aar"
+            local aar="${WORKDIR}/${jar_name}.aar"
             echo "==> Mirror $jar_name ← $url"
-            curl -fsSL -o "$aar" "$url"
-            unzip -p "$aar" classes.jar > "/tmp/deps/${jar_name}"
-            gh release upload "$TAG" "/tmp/deps/${jar_name}" --repo "$REPO" --clobber
-            rm -f "$aar" "/tmp/deps/${jar_name}"
+            curl -fsSL --retry 3 --retry-delay 3 -o "$aar" "$url" || { echo "::error::Gagal unduh AAR $jar_name"; rm -f "$aar"; return 1; }
+            unzip -p "$aar" classes.jar > "${WORKDIR}/${jar_name}" || { echo "::error::classes.jar tidak ada di $aar"; rm -f "$aar" "${WORKDIR}/${jar_name}"; return 1; }
+            local size; size=$(stat -c%s "${WORKDIR}/${jar_name}" 2>/dev/null || echo 0)
+            [ "$size" -lt 100 ] && { echo "::error::$jar_name terlalu kecil"; rm -f "$aar" "${WORKDIR}/${jar_name}"; return 1; }
+            echo "    size: $size bytes"
+            gh release upload "$TAG" "${WORKDIR}/${jar_name}" --repo "$REPO" --clobber
+            rm -f "$aar" "${WORKDIR}/${jar_name}"
           }
 
+          echo "::group::Mirror base deps"
+          download_and_upload "jdk17-musl-aarch64.tar.gz" \
+            "https://download.bell-sw.com/java/17.0.18+10/bellsoft-jdk17.0.18+10-linux-aarch64-musl.tar.gz" \
+            "https://cdn.azul.com/zulu/bin/zulu17.54.21-ca-jdk17.0.13-linux_musl_aarch64.tar.gz"
+          download_and_upload "kotlin-compiler-2.0.21.zip" \
+            "https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip"
+          download_and_upload "r8-8.7.18.jar" \
+            "https://dl.google.com/android/maven2/com/android/tools/r8/8.7.18/r8-8.7.18.jar"
+          download_and_upload "kotlin-compose-compiler-plugin-2.0.21.jar" \
+            "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compose-compiler-plugin/2.0.21/kotlin-compose-compiler-plugin-2.0.21.jar"
+          download_and_upload "platform-34.zip" \
+            "https://dl.google.com/android/repository/platform-34-ext7_r03.zip" \
+            "https://dl.google.com/android/repository/platform-34-ext7_r02.zip"
+          download_and_upload "kotlinx-coroutines-core-jvm-1.9.0.jar" \
+            "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.9.0/kotlinx-coroutines-core-jvm-1.9.0.jar"
+          download_and_upload "annotation-1.9.1.jar" \
+            "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.9.1/annotation-1.9.1.jar"
+          echo "::endgroup::"
+
+          echo "::group::Mirror Compose AAR → jar"
           mirror_aar_jar "compose-runtime.jar"        "androidx.compose.runtime"    "runtime-android"     "1.7.5"
+          mirror_aar_jar "compose-ui.jar"             "androidx.compose.ui"         "ui-android"          "1.7.5"
+          mirror_aar_jar "material3.jar"              "androidx.compose.material3"  "material3-android"   "1.3.1"
+          mirror_aar_jar "compose-foundation.jar"     "androidx.compose.foundation" "foundation-android"  "1.7.5"
+          mirror_aar_jar "lifecycle-viewmodel.jar"    "androidx.lifecycle"          "lifecycle-viewmodel" "2.8.7"
+          echo "::endgroup::"
+
+          echo "::group::Verifikasi akhir"
+          gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[] | "\(.name) — \(.size) bytes"'
+          echo "::endgroup::" "runtime-android"     "1.7.5"
           mirror_aar_jar "compose-ui.jar"             "androidx.compose.ui"         "ui-android"          "1.7.5"
           mirror_aar_jar "material3.jar"              "androidx.compose.material3"  "material3-android"   "1.3.1"
           mirror_aar_jar "compose-foundation.jar"     "androidx.compose.foundation" "foundation-android"  "1.7.5"
