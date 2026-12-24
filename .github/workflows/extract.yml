@@ -162,14 +162,10 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # Sinkronkan dengan remote terbaru agar tidak terjadi rename/delete conflict
           git fetch origin main
           git reset --hard origin/main
 
-          # Hapus ZIP sumber jika masih ada di HEAD terbaru
           rm -f "$ZIP_FILE"
-
-          # Hapus folder releases/ jika ada di repo (aset sudah di GitHub Releases)
           rm -rf releases
 
           git add -A
@@ -218,43 +214,61 @@ jobs:
             gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true
           }
 
-          if ! existing | grep -qx "jdk17-musl-aarch64.tar.gz"; then
-            echo "==> Mirror JDK 17 (musl aarch64)"
-            curl -fsSL -o jdk17-musl-aarch64.tar.gz \
-              "https://download.bell-sw.com/java/17.0.18+10/bellsoft-jdk17.0.18+10-linux-aarch64-musl.tar.gz" || \
-            curl -fsSL -o jdk17-musl-aarch64.tar.gz \
-              "https://cdn.azul.com/zulu/bin/zulu17.54.21-ca-jdk17.0.13-linux_musl_aarch64.tar.gz"
-            gh release upload "$TAG" jdk17-musl-aarch64.tar.gz --repo "$REPO" --clobber
-            rm -f jdk17-musl-aarch64.tar.gz
-          else echo "SKIP JDK (sudah ada)"; fi
+          download_and_upload() {
+            local name="$1" url="$2"
+            if existing | grep -qx "$name"; then
+              echo "SKIP $name (sudah ada)"; return 0
+            fi
+            echo "==> Mirror $name ← $url"
+            curl -fsSL -o "$name" "$url"
+            gh release upload "$TAG" "$name" --repo "$REPO" --clobber
+            rm -f "$name"
+          }
 
-          if ! existing | grep -qx "kotlin-compiler-2.0.21.zip"; then
-            echo "==> Mirror Kotlin compiler 2.0.21"
-            curl -fsSL -o kotlin-compiler-2.0.21.zip \
-              "https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip"
-            gh release upload "$TAG" kotlin-compiler-2.0.21.zip --repo "$REPO" --clobber
-            rm -f kotlin-compiler-2.0.21.zip
-          else echo "SKIP Kotlin (sudah ada)"; fi
+          download_and_upload "jdk17-musl-aarch64.tar.gz" \
+            "https://download.bell-sw.com/java/17.0.18+10/bellsoft-jdk17.0.18+10-linux-aarch64-musl.tar.gz"
 
-          if ! existing | grep -qx "r8-8.7.18.jar"; then
-            echo "==> Mirror R8 8.7.18"
-            curl -fsSL -o r8-8.7.18.jar \
-              "https://dl.google.com/android/maven2/com/android/tools/r8/8.7.18/r8-8.7.18.jar"
-            gh release upload "$TAG" r8-8.7.18.jar --repo "$REPO" --clobber
-            rm -f r8-8.7.18.jar
-          else echo "SKIP R8 (sudah ada)"; fi
+          download_and_upload "kotlin-compiler-2.0.21.zip" \
+            "https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip"
 
-          if ! existing | grep -qx "kotlin-compose-compiler-plugin-2.0.21.jar"; then
-            echo "==> Mirror Compose compiler plugin"
-            curl -fsSL -o kotlin-compose-compiler-plugin-2.0.21.jar \
-              "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compose-compiler-plugin/2.0.21/kotlin-compose-compiler-plugin-2.0.21.jar"
-            gh release upload "$TAG" kotlin-compose-compiler-plugin-2.0.21.jar --repo "$REPO" --clobber
-            rm -f kotlin-compose-compiler-plugin-2.0.21.jar
-          else echo "SKIP Compose compiler (sudah ada)"; fi
+          download_and_upload "r8-8.7.18.jar" \
+            "https://dl.google.com/android/maven2/com/android/tools/r8/8.7.18/r8-8.7.18.jar"
 
-          if ! existing | grep -qx "platform-34.zip"; then
-            echo "==> Mirror Android platform-34.zip"
-            curl -fsSL -o platform-34.zip \
+          download_and_upload "kotlin-compose-compiler-plugin-2.0.21.jar" \
+            "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compose-compiler-plugin/2.0.21/kotlin-compose-compiler-plugin-2.0.21.jar"
+
+          download_and_upload "platform-34.zip" \
+            "https://dl.google.com/android/repository/platform-34_r02.zip"
+
+          download_and_upload "kotlinx-coroutines-core-jvm-1.9.0.jar" \
+            "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.9.0/kotlinx-coroutines-core-jvm-1.9.0.jar"
+
+          download_and_upload "annotation-1.9.1.jar" \
+            "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.9.1/annotation-1.9.1.jar"
+
+          mirror_aar_jar() {
+            local jar_name="$1" group="$2" artifact="$3" version="$4"
+            if existing | grep -qx "$jar_name"; then
+              echo "SKIP $jar_name (sudah ada)"; return 0
+            fi
+            local base="${group//.//}"
+            local url="https://dl.google.com/dl/android/maven2/${base}/${artifact}/${version}/${artifact}-${version}.aar"
+            local aar="/tmp/deps/${jar_name}.aar"
+            echo "==> Mirror $jar_name ← $url"
+            curl -fsSL -o "$aar" "$url"
+            unzip -p "$aar" classes.jar > "/tmp/deps/${jar_name}"
+            gh release upload "$TAG" "/tmp/deps/${jar_name}" --repo "$REPO" --clobber
+            rm -f "$aar" "/tmp/deps/${jar_name}"
+          }
+
+          mirror_aar_jar "compose-runtime.jar"        "androidx.compose.runtime"    "runtime-android"     "1.7.5"
+          mirror_aar_jar "compose-ui.jar"             "androidx.compose.ui"         "ui-android"          "1.7.5"
+          mirror_aar_jar "material3.jar"              "androidx.compose.material3"  "material3-android"   "1.3.1"
+          mirror_aar_jar "compose-foundation.jar"     "androidx.compose.foundation" "foundation-android"  "1.7.5"
+          mirror_aar_jar "lifecycle-viewmodel.jar"    "androidx.lifecycle"          "lifecycle-viewmodel" "2.8.7"
+
+          echo "=== Deps di release $TAG ==="
+          gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[] | "\(.name) — \(.size) bytes"'            curl -fsSL -o platform-34.zip \
               "https://dl.google.com/android/repository/platform-34_r02.zip"
             gh release upload "$TAG" platform-34.zip --repo "$REPO" --clobber
             rm -f platform-34.zip
