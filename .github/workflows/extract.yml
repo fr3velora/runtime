@@ -1,4 +1,4 @@
-name: Extract ZIP to Repo
+name: Upload Runtime Assets from ZIP
 
 on:
   push:
@@ -8,97 +8,130 @@ on:
   workflow_dispatch:
 
 jobs:
-  extract:
+  upload:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
 
+    env:
+      # Hanya dua file ini yang diproses. Selain ini diabaikan sepenuhnya.
+      ROOTFS_NAME: fr3velora-minirootfs-1.0.0-aarch64.rootfs
+      CLOUDFLARED_NAME: libcloudflared.so
+
+      # Target release
+      RELEASE_TAG: v1.0.0
+
+      # Verifikasi integritas — kosongkan untuk skip cek
+      ROOTFS_SHA256: 048055788089289357db1314c171a9a91bf2bd1170a57708c57efde2099a9189
+      CLOUDFLARED_SHA256: abe54a006acf9faf2d19ee9d953cb0d0804e92f59c5382a162e57b84d086f56f
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Cari ZIP di root
+      - name: Cari ZIP terbaru di root
+        id: find
         run: |
           set -euo pipefail
-          ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
+          ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" -printf '%T@ %p\n' 2>/dev/null \
+            | sort -rn | head -n1 | cut -d' ' -f2- || true)
           [ -n "$ZIP_FILE" ] || { echo "::error::Tidak ada .zip di root."; exit 1; }
           echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
+          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_OUTPUT"
+          echo "ZIP: $ZIP_FILE"
 
-      - name: Ekstrak ke folder sementara
+      - name: Ekstrak & ambil dua file runtime saja
         run: |
           set -euo pipefail
-          rm -rf .extracted && mkdir -p .extracted
-          unzip -o "$ZIP_FILE" -d .extracted
+          rm -rf .extracted .runtime-assets
+          mkdir -p .extracted .runtime-assets
 
-      - name: Hapus data lama & timpa hasil ekstrak
-        run: |
-          set -euo pipefail
-          for item in * .[!.]*; do
-            case "$item" in
-              .git|.github|.extracted|"$ZIP_FILE"|README.md|.|..) continue ;;
-            esac
-            rm -rf -- "$item"
+          unzip -q -o "$ZIP_FILE" -d .extracted
+
+          for NAME in "$ROOTFS_NAME" "$CLOUDFLARED_NAME"; do
+            SRC=$(find .extracted -type f -name "$NAME" | head -n 1 || true)
+            if [ -z "$SRC" ]; then
+              echo "::error::File '$NAME' tidak ditemukan di dalam ZIP."
+              echo "Isi ZIP:"
+              find .extracted -maxdepth 3 -type f | head -n 30
+              exit 1
+            fi
+            echo "Ditemukan: $SRC  →  .runtime-assets/$NAME"
+            cp -a "$SRC" ".runtime-assets/$NAME"
           done
-          shopt -s dotglob
-          cp -a .extracted/* .
-          find . -name ".DS_Store" -delete 2>/dev/null || true
-          rm -rf .extracted
-          ls -la
 
-      - name: Upload aset ke GitHub Releases
+          echo "--- .runtime-assets ---"
+          ls -la .runtime-assets
+
+      - name: Verifikasi SHA-256
+        run: |
+          set -euo pipefail
+          check() {
+            local file="$1" expected="$2"
+            if [ -z "$expected" ]; then
+              echo "SKIP: $file (hash kosong)"
+              return 0
+            fi
+            local actual
+            actual=$(sha256sum "$file" | awk '{print $1}')
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::SHA-256 tidak cocok untuk $file"
+              echo "  expected: $expected"
+              echo "  actual  : $actual"
+              echo "Update hash di env workflow kalau file memang baru."
+              exit 1
+            fi
+            echo "OK: $(basename "$file") — $actual"
+          }
+          check ".runtime-assets/$ROOTFS_NAME"       "$ROOTFS_SHA256"
+          check ".runtime-assets/$CLOUDFLARED_NAME"  "$CLOUDFLARED_SHA256"
+
+      - name: Upload ke GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ ! -d releases/download ]; then
-            echo "Folder releases/download tidak ada — skip upload aset release."
+          REPO="${GITHUB_REPOSITORY}"
+          TAG="${RELEASE_TAG}"
+
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release '$TAG' belum ada — membuat baru."
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --title "$TAG" \
+              --notes "Runtime assets $TAG" \
+              --latest
+          else
+            echo "Release '$TAG' sudah ada — aset akan ditimpa."
+          fi
+
+          for NAME in "$ROOTFS_NAME" "$CLOUDFLARED_NAME"; do
+            f=".runtime-assets/$NAME"
+            echo "Upload: $NAME ($(du -h "$f" | cut -f1))"
+            gh release upload "$TAG" "$f" --repo "$REPO" --clobber
+          done
+
+      - name: Bersihkan folder sementara
+        run: rm -rf .extracted .runtime-assets
+
+      - name: Hapus ZIP dari repo setelah diproses
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          rm -f "$ZIP_FILE"
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan — skip commit."
             exit 0
           fi
 
-          REPO="${GITHUB_REPOSITORY}"
-
-          mapfile -t TAGS < <(find releases/download -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
-          if [ "${#TAGS[@]}" -eq 0 ]; then
-            echo "::error::Tidak ada tag di dalam releases/download/"
-            exit 1
-          fi
-
-          for TAG in "${TAGS[@]}"; do
-            echo "=================================================="
-            echo "  Release tag: $TAG"
-            echo "=================================================="
-
-            if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-              echo "Release '$TAG' belum ada — membuat baru."
-              gh release create "$TAG" \
-                --repo "$REPO" \
-                --title "$TAG" \
-                --notes "Runtime assets $TAG"
-            else
-              echo "Release '$TAG' sudah ada — akan ditambah/ditimpa asetnya."
-            fi
-
-            while IFS= read -r -d '' f; do
-              name=$(basename "$f")
-              echo "Upload: $name ($(du -h "$f" | cut -f1))"
-              gh release upload "$TAG" "$f" --repo "$REPO" --clobber
-            done < <(find "releases/download/$TAG" -maxdepth 1 -type f -print0)
-          done
-
-      - name: Commit & push hasil ekstrak
-        run: |
-          set -euo pipefail
-
-          # File di releases/download/ sudah menjadi aset release — hapus dari repo
-          # supaya tidak dobel & tidak membengkakkan riwayat git.
-          # Jika ingin tetap menyimpannya di repo, komentari baris di bawah.
-          rm -rf releases
-
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git diff --cached --quiet || {
-            git commit -m "chore: ekstrak ZIP terbaru ($ZIP_FILE)"
+          git commit -m "chore: hapus ZIP setelah upload runtime assets ($ZIP_FILE)"
+          git push || {
+            echo "Push gagal — coba rebase lalu push ulang."
+            git pull --rebase --autostash
             git push
           }
