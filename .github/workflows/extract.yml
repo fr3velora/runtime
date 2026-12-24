@@ -14,7 +14,7 @@ on:
         type: boolean
 
 concurrency:
-  group: runtime-assets-${{ github.ref }}
+  group: runtime-main-lock
   cancel-in-progress: false
 
 jobs:
@@ -48,8 +48,9 @@ jobs:
           ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" -printf '%T@ %p\n' 2>/dev/null \
             | sort -rn | head -n1 | cut -d' ' -f2- || true)
           if [ -z "$ZIP_FILE" ]; then
-            echo "::warning::Tidak ada .zip di root — skip asset upload."
+            echo "::notice::Tidak ada .zip di root — skip runtime asset upload."
             echo "HAS_ZIP=false" >> "$GITHUB_OUTPUT"
+            echo "HAS_RUNTIME=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
@@ -57,7 +58,8 @@ jobs:
           echo "HAS_ZIP=true" >> "$GITHUB_OUTPUT"
           echo "ZIP: $ZIP_FILE"
 
-      - name: Ekstrak & ambil file runtime
+      - name: Ekstrak & cari file runtime di dalam ZIP
+        id: scan
         if: steps.find.outputs.HAS_ZIP == 'true'
         run: |
           set -euo pipefail
@@ -66,29 +68,42 @@ jobs:
 
           unzip -q -o "$ZIP_FILE" -d .extracted
 
-          for NAME in "$ROOTFS_NAME" "$CLOUDFLARED_NAME"; do
+          FOUND=0
+          for NAME in "$ROOTFS_NAME" "$CLOUDFLARED_NAME" "$CORE_CLASSES_NAME"; do
             SRC=$(find .extracted -type f -name "$NAME" | head -n 1 || true)
-            if [ -z "$SRC" ]; then
-              echo "::error::File '$NAME' tidak ditemukan di dalam ZIP."
-              find .extracted -maxdepth 3 -type f | head -n 30
-              exit 1
+            if [ -n "$SRC" ]; then
+              echo "Ditemukan: $SRC  →  .runtime-assets/$NAME"
+              cp -a "$SRC" ".runtime-assets/$NAME"
+              FOUND=$((FOUND + 1))
+            else
+              echo "Tidak ada: $NAME"
             fi
-            echo "Ditemukan: $SRC  →  .runtime-assets/$NAME"
-            cp -a "$SRC" ".runtime-assets/$NAME"
           done
 
-          SRC_CORE=$(find .extracted -type f -name "$CORE_CLASSES_NAME" | head -n 1 || true)
-          if [ -n "$SRC_CORE" ]; then
-            echo "Ditemukan: $SRC_CORE  →  .runtime-assets/$CORE_CLASSES_NAME"
-            cp -a "$SRC_CORE" ".runtime-assets/$CORE_CLASSES_NAME"
+          if [ "$FOUND" -eq 0 ]; then
+            echo "::notice::ZIP tidak berisi aset runtime — skip upload aset (mungkin ZIP source app)."
+            echo "HAS_RUNTIME=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::$CORE_CLASSES_NAME tidak ada di ZIP — hanya upload rootfs & cloudflared."
+            echo "HAS_RUNTIME=true" >> "$GITHUB_OUTPUT"
           fi
 
           ls -la .runtime-assets
 
+      - name: Pastikan rootfs & cloudflared ada jika diproses
+        if: steps.find.outputs.HAS_ZIP == 'true' && steps.scan.outputs.HAS_RUNTIME == 'true'
+        run: |
+          set -euo pipefail
+          if [ ! -f ".runtime-assets/$ROOTFS_NAME" ]; then
+            echo "::error::ZIP tidak berisi $ROOTFS_NAME, padahal ada aset runtime lain."
+            exit 1
+          fi
+          if [ ! -f ".runtime-assets/$CLOUDFLARED_NAME" ]; then
+            echo "::error::ZIP tidak berisi $CLOUDFLARED_NAME, padahal ada aset runtime lain."
+            exit 1
+          fi
+
       - name: Verifikasi SHA-256
-        if: steps.find.outputs.HAS_ZIP == 'true'
+        if: steps.find.outputs.HAS_ZIP == 'true' && steps.scan.outputs.HAS_RUNTIME == 'true'
         run: |
           set -euo pipefail
           check() {
@@ -110,7 +125,7 @@ jobs:
           check ".runtime-assets/$CORE_CLASSES_NAME" "$CORE_CLASSES_SHA256"
 
       - name: Upload runtime assets ke release v1.0.0
-        if: steps.find.outputs.HAS_ZIP == 'true'
+        if: steps.find.outputs.HAS_ZIP == 'true' && steps.scan.outputs.HAS_RUNTIME == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -154,7 +169,7 @@ jobs:
           # Hapus ZIP sumber jika masih ada di HEAD terbaru
           rm -f "$ZIP_FILE"
 
-          # Hapus folder releases/ (aset sudah diunggah ke GitHub Releases, bukan disimpan di repo)
+          # Hapus folder releases/ jika ada di repo (aset sudah di GitHub Releases)
           rm -rf releases
 
           git add -A
@@ -165,7 +180,6 @@ jobs:
 
           git commit -m "chore: hapus ZIP & folder releases setelah upload runtime assets ($ZIP_FILE)"
 
-          # Push dengan retry sederhana jika ada race condition
           for attempt in 1 2 3; do
             if git push; then
               echo "Push berhasil pada percobaan $attempt."
@@ -204,7 +218,6 @@ jobs:
             gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true
           }
 
-          # JDK 17 musl aarch64
           if ! existing | grep -qx "jdk17-musl-aarch64.tar.gz"; then
             echo "==> Mirror JDK 17 (musl aarch64)"
             curl -fsSL -o jdk17-musl-aarch64.tar.gz \
@@ -215,7 +228,6 @@ jobs:
             rm -f jdk17-musl-aarch64.tar.gz
           else echo "SKIP JDK (sudah ada)"; fi
 
-          # Kotlin compiler
           if ! existing | grep -qx "kotlin-compiler-2.0.21.zip"; then
             echo "==> Mirror Kotlin compiler 2.0.21"
             curl -fsSL -o kotlin-compiler-2.0.21.zip \
@@ -224,7 +236,6 @@ jobs:
             rm -f kotlin-compiler-2.0.21.zip
           else echo "SKIP Kotlin (sudah ada)"; fi
 
-          # R8
           if ! existing | grep -qx "r8-8.7.18.jar"; then
             echo "==> Mirror R8 8.7.18"
             curl -fsSL -o r8-8.7.18.jar \
@@ -233,7 +244,6 @@ jobs:
             rm -f r8-8.7.18.jar
           else echo "SKIP R8 (sudah ada)"; fi
 
-          # Compose compiler plugin
           if ! existing | grep -qx "kotlin-compose-compiler-plugin-2.0.21.jar"; then
             echo "==> Mirror Compose compiler plugin"
             curl -fsSL -o kotlin-compose-compiler-plugin-2.0.21.jar \
@@ -242,7 +252,6 @@ jobs:
             rm -f kotlin-compose-compiler-plugin-2.0.21.jar
           else echo "SKIP Compose compiler (sudah ada)"; fi
 
-          # Android platform-34.zip
           if ! existing | grep -qx "platform-34.zip"; then
             echo "==> Mirror Android platform-34.zip"
             curl -fsSL -o platform-34.zip \
@@ -251,8 +260,44 @@ jobs:
             rm -f platform-34.zip
           else echo "SKIP Android SDK (sudah ada)"; fi
 
-          # Coroutines JVM
           if ! existing | grep -qx "kotlinx-coroutines-core-jvm-1.9.0.jar"; then
+            echo "==> Mirror Coroutines JVM"
+            curl -fsSL -o kotlinx-coroutines-core-jvm-1.9.0.jar \
+              "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.9.0/kotlinx-coroutines-core-jvm-1.9.0.jar"
+            gh release upload "$TAG" kotlinx-coroutines-core-jvm-1.9.0.jar --repo "$REPO" --clobber
+            rm -f kotlinx-coroutines-core-jvm-1.9.0.jar
+          else echo "SKIP Coroutines (sudah ada)"; fi
+
+          if ! existing | grep -qx "annotation-1.9.1.jar"; then
+            echo "==> Mirror Annotation 1.9.1"
+            curl -fsSL -o annotation-1.9.1.jar \
+              "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.9.1/annotation-1.9.1.jar"
+            gh release upload "$TAG" annotation-1.9.1.jar --repo "$REPO" --clobber
+            rm -f annotation-1.9.1.jar
+          else echo "SKIP Annotation (sudah ada)"; fi
+
+          mirror_aar_jar() {
+            local jar_name="$1" group="$2" artifact="$3" version="$4"
+            if existing | grep -qx "$jar_name"; then
+              echo "SKIP $jar_name (sudah ada)"; return 0
+            fi
+            local base="${group//.//}"
+            local url="https://dl.google.com/dl/android/maven2/${base}/${artifact}/${version}/${artifact}-${version}.aar"
+            local aar="/tmp/deps/${jar_name}.aar"
+            echo "==> Mirror $jar_name ← $url"
+            curl -fsSL -o "$aar" "$url"
+            unzip -p "$aar" classes.jar > "/tmp/deps/${jar_name}"
+            gh release upload "$TAG" "/tmp/deps/${jar_name}" --repo "$REPO" --clobber
+            rm -f "$aar" "/tmp/deps/${jar_name}"
+          }
+          mirror_aar_jar "compose-runtime.jar"        "androidx.compose.runtime"    "runtime-android"     "1.7.5"
+          mirror_aar_jar "compose-ui.jar"             "androidx.compose.ui"         "ui-android"          "1.7.5"
+          mirror_aar_jar "material3.jar"              "androidx.compose.material3"  "material3-android"   "1.3.1"
+          mirror_aar_jar "compose-foundation.jar"     "androidx.compose.foundation" "foundation-android"  "1.7.5"
+          mirror_aar_jar "lifecycle-viewmodel.jar"    "androidx.lifecycle"          "lifecycle-viewmodel" "2.8.7"
+
+          echo "=== Deps di release $TAG ==="
+          gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[] | "\(.name) — \(.size) bytes"'routines-core-jvm-1.9.0.jar"; then
             echo "==> Mirror Coroutines JVM"
             curl -fsSL -o kotlinx-coroutines-core-jvm-1.9.0.jar \
               "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.9.0/kotlinx-coroutines-core-jvm-1.9.0.jar"
