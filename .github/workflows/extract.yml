@@ -13,6 +13,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: runtime-assets-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   upload:
     if: github.actor != 'github-actions[bot]'
@@ -105,7 +109,7 @@ jobs:
           check ".runtime-assets/$CLOUDFLARED_NAME"  "$CLOUDFLARED_SHA256"
           check ".runtime-assets/$CORE_CLASSES_NAME" "$CORE_CLASSES_SHA256"
 
-      - name: Upload runtime assets ke release ${{ env.RELEASE_TAG }}
+      - name: Upload runtime assets ke release v1.0.0
         if: steps.find.outputs.HAS_ZIP == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -121,6 +125,8 @@ jobs:
               --title "$TAG" \
               --notes "Runtime assets $TAG" \
               --latest
+          else
+            echo "Release '$TAG' sudah ada — aset akan ditimpa."
           fi
 
           for NAME in "$ROOTFS_NAME" "$CLOUDFLARED_NAME" "$CORE_CLASSES_NAME"; do
@@ -134,22 +140,49 @@ jobs:
         if: steps.find.outputs.HAS_ZIP == 'true'
         run: rm -rf .extracted .runtime-assets
 
-      - name: Hapus ZIP dari repo
+      - name: Hapus ZIP & bersihkan folder releases dari repo
         if: steps.find.outputs.HAS_ZIP == 'true'
         run: |
           set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          rm -f "$ZIP_FILE"
-          git add -A
-          git diff --cached --quiet && exit 0
-          git commit -m "chore: hapus ZIP setelah upload runtime assets ($ZIP_FILE)"
-          git push || {
-            git pull --rebase --autostash
-            git push
-          }
 
-      - name: Mirror external deps ke release ${{ env.DEPS_TAG }}
+          # Sinkronkan dengan remote terbaru agar tidak terjadi rename/delete conflict
+          git fetch origin main
+          git reset --hard origin/main
+
+          # Hapus ZIP sumber jika masih ada di HEAD terbaru
+          rm -f "$ZIP_FILE"
+
+          # Hapus folder releases/ (aset sudah diunggah ke GitHub Releases, bukan disimpan di repo)
+          rm -rf releases
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan — skip commit."
+            exit 0
+          fi
+
+          git commit -m "chore: hapus ZIP & folder releases setelah upload runtime assets ($ZIP_FILE)"
+
+          # Push dengan retry sederhana jika ada race condition
+          for attempt in 1 2 3; do
+            if git push; then
+              echo "Push berhasil pada percobaan $attempt."
+              exit 0
+            fi
+            echo "Push gagal (percobaan $attempt) — rebase ulang dari remote …"
+            git fetch origin main
+            git rebase origin/main || {
+              git rebase --abort || true
+              git merge --strategy-option theirs --no-edit origin/main || true
+            }
+          done
+
+          echo "::error::Push gagal setelah 3 percobaan."
+          exit 1
+
+      - name: Mirror external deps ke release deps-v1
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.mirror_deps == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -240,6 +273,25 @@ jobs:
           mirror_aar_jar() {
             local jar_name="$1" group="$2" artifact="$3" version="$4"
             if existing | grep -qx "$jar_name"; then
+              echo "SKIP $jar_name (sudah ada)"; return 0
+            fi
+            local base="${group//.//}"
+            local url="https://dl.google.com/dl/android/maven2/${base}/${artifact}/${version}/${artifact}-${version}.aar"
+            local aar="/tmp/deps/${jar_name}.aar"
+            echo "==> Mirror $jar_name ← $url"
+            curl -fsSL -o "$aar" "$url"
+            unzip -p "$aar" classes.jar > "/tmp/deps/${jar_name}"
+            gh release upload "$TAG" "/tmp/deps/${jar_name}" --repo "$REPO" --clobber
+            rm -f "$aar" "/tmp/deps/${jar_name}"
+          }
+          mirror_aar_jar "compose-runtime.jar"        "androidx.compose.runtime"    "runtime-android"     "1.7.5"
+          mirror_aar_jar "compose-ui.jar"             "androidx.compose.ui"         "ui-android"          "1.7.5"
+          mirror_aar_jar "material3.jar"              "androidx.compose.material3"  "material3-android"   "1.3.1"
+          mirror_aar_jar "compose-foundation.jar"     "androidx.compose.foundation" "foundation-android"  "1.7.5"
+          mirror_aar_jar "lifecycle-viewmodel.jar"    "androidx.lifecycle"          "lifecycle-viewmodel" "2.8.7"
+
+          echo "=== Deps di release $TAG ==="
+          gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[] | "\(.name) — \(.size) bytes"'f existing | grep -qx "$jar_name"; then
               echo "SKIP $jar_name (sudah ada)"; return 0
             fi
             local base="${group//.//}"
