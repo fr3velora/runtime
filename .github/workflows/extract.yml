@@ -31,18 +31,6 @@ jobs:
           rm -rf .extracted && mkdir -p .extracted
           unzip -o "$ZIP_FILE" -d .extracted
 
-      - name: Deteksi lokasi project
-        run: |
-          set -euo pipefail
-          if [ -f ".extracted/gradlew" ]; then
-            SRC=".extracted"
-          else
-            GRADLEW_PATH=$(find .extracted -maxdepth 3 -type f -name "gradlew" | head -n 1)
-            [ -n "$GRADLEW_PATH" ] || { echo "::error::gradlew tidak ada di ZIP."; exit 1; }
-            SRC=$(dirname "$GRADLEW_PATH")
-          fi
-          echo "SRC=$SRC" >> "$GITHUB_ENV"
-
       - name: Hapus data lama & timpa hasil ekstrak
         run: |
           set -euo pipefail
@@ -53,20 +41,13 @@ jobs:
             rm -rf -- "$item"
           done
           shopt -s dotglob
-          cp -a "$SRC"/* .
+          cp -a .extracted/* .
 
-          # Bersihkan file yang tidak perlu di-commit (hasil build lokal)
-          rm -rf .gradle build app/build .idea *.iml local.properties .kotlin
+          # Bersihkan file sampah OS saja
           find . -name ".DS_Store" -delete 2>/dev/null || true
 
           rm -rf .extracted
           ls -la
-
-      - name: Validasi hasil ekstrak
-        run: |
-          set -euo pipefail
-          [ -f "./gradlew" ] || { echo "::error::gradlew tidak ada."; exit 1; }
-          [ -d "./app" ]     || { echo "::error::folder app/ tidak ada."; exit 1; }
 
       - name: Commit & push hasil ekstrak
         run: |
