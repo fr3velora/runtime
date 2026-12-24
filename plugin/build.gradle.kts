@@ -18,7 +18,6 @@ android {
     buildFeatures { compose = true }
 }
 
-// Semua compileOnly: library sudah ada di APK host, jadi tidak ikut masuk dex.
 dependencies {
     compileOnly(platform("androidx.compose:compose-bom:2024.10.01"))
     compileOnly("androidx.compose.ui:ui")
@@ -28,7 +27,6 @@ dependencies {
     compileOnly("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
 
-// Kelas dan R milik :app, termasuk akses ke deklarasi `internal`.
 val appBuild = project(":app").layout.buildDirectory
 val appClasses = files(appBuild.dir("tmp/kotlin-classes/debug"))
 val appR = fileTree(appBuild.dir("intermediates")) { include("**/debug/**/R.jar") }
