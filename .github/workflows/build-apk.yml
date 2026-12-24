@@ -1,0 +1,164 @@
+name: Extract ZIP & Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+
+concurrency:
+  group: runtime-main-lock
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cari & ekstrak ZIP
+        id: extract
+        run: |
+          set -euo pipefail
+          ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2- || true)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "HAS_ZIP=false" >> "$GITHUB_OUTPUT"
+            echo "IS_SOURCE=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
+          echo "HAS_ZIP=true" >> "$GITHUB_OUTPUT"
+          rm -rf .extracted && mkdir -p .extracted
+          unzip -o "$ZIP_FILE" -d .extracted
+
+      - name: Cek ZIP berisi project Gradle
+        id: check_src
+        if: steps.extract.outputs.HAS_ZIP == 'true'
+        run: |
+          set -euo pipefail
+          if [ ! -f ".extracted/gradlew" ] || [ ! -d ".extracted/app" ]; then
+            echo "IS_SOURCE=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "IS_SOURCE=true" >> "$GITHUB_OUTPUT"
+
+      - name: Timpa isi repo dengan hasil ekstrak
+        if: steps.extract.outputs.HAS_ZIP == 'true' && steps.check_src.outputs.IS_SOURCE == 'true'
+        run: |
+          set -euo pipefail
+          rm -rf .extracted/releases
+          git fetch origin main
+          git reset --hard origin/main
+          for item in * .[!.]*; do
+            case "$item" in
+              .git|.github|.extracted|"$ZIP_FILE"|README.md|.|..) continue ;;
+            esac
+            rm -rf -- "$item"
+          done
+          shopt -s dotglob
+          cp -a .extracted/* .
+          find . -name ".DS_Store" -delete 2>/dev/null || true
+          rm -rf .extracted
+
+      - name: Commit & push hasil ekstrak
+        if: steps.extract.outputs.HAS_ZIP == 'true' && steps.check_src.outputs.IS_SOURCE == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -f "$ZIP_FILE"
+          git add -A
+          git diff --cached --quiet && { echo "Tidak ada perubahan."; exit 0; }
+          git commit -m "chore: ekstrak ZIP terbaru ($ZIP_FILE)"
+          for attempt in 1 2 3; do
+            git push && exit 0
+            git fetch origin main
+            git rebase origin/main || { git rebase --abort || true; git merge --strategy-option theirs --no-edit origin/main || true; }
+          done
+          exit 1
+
+      - name: Validasi struktur project
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        run: |
+          set -euo pipefail
+          [ -f "./gradlew" ] || { echo "::error::gradlew tidak ada"; exit 1; }
+          [ -d "./app" ]     || { echo "::error::app/ tidak ada"; exit 1; }
+
+      - name: Set up JDK 17
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: chmod gradlew
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        run: chmod +x ./gradlew
+
+      - name: Build Debug APK
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Build core-classes.jar
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/coreclasses
+          [ -d app/build/tmp/kotlin-classes/debug ] && cp -r app/build/tmp/kotlin-classes/debug/. /tmp/coreclasses/
+          [ -d app/build/intermediates/javac/debug/classes ] && cp -r app/build/intermediates/javac/debug/classes/. /tmp/coreclasses/
+          [ -z "$(ls -A /tmp/coreclasses)" ] && { echo "::error::core-classes kosong"; exit 1; }
+          (cd /tmp/coreclasses && jar cf /tmp/core-classes.jar .)
+          ls -lh /tmp/core-classes.jar
+
+      - name: Upload core-classes.jar → v1.0.0
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="${GITHUB_REPOSITORY}"; TAG="v1.0.0"
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "Runtime assets $TAG" --latest
+          gh release upload "$TAG" /tmp/core-classes.jar --repo "$REPO" --clobber
+
+      - name: Siapkan APK final
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        run: |
+          set -euo pipefail
+          DATE=$(TZ=Asia/Jakarta date +%Y-%m-%d)
+          mkdir -p dist
+          APK_SRC=$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n1 || true)
+          [ -n "$APK_SRC" ] || { echo "::error::APK tidak ditemukan"; exit 1; }
+          cp "$APK_SRC" "dist/fr3velora-${DATE}.apk"
+          echo "DATE=$DATE" >> "$GITHUB_ENV"
+          ls -lh dist
+
+      - name: Upload APK (artifact)
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fr3velora-apk
+          path: dist/fr3velora-*.apk
+          retention-days: 14
+
+      - name: Upload APK ke Release
+        if: steps.check_src.outputs.IS_SOURCE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="${GITHUB_REPOSITORY}"; TAG="apk-${DATE}"
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$REPO" --title "APK Build ${DATE}" --notes "Build APK ${DATE}" --latest
+          gh release upload "$TAG" "dist/fr3velora-${DATE}.apk" --repo "$REPO" --clobber
