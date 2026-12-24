@@ -86,11 +86,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
-      - name: Build Debug APK
+      - name: Build APK (installable)
         run: ./gradlew assembleDebug --no-daemon --stacktrace
-
-      - name: Build Release APK (unsigned)
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Build core-classes.jar
         run: |
@@ -132,34 +129,22 @@ jobs:
 
           gh release upload "$TAG" /tmp/core-classes.jar --repo "$REPO" --clobber
 
-      - name: Rename APK dengan tanggal
+      - name: Siapkan APK final dengan nama bersih
         run: |
           set -euo pipefail
           DATE=$(TZ=Asia/Jakarta date +%Y-%m-%d)
-          mkdir -p dist/debug dist/release
-          for f in app/build/outputs/apk/debug/*.apk; do
-            [ -e "$f" ] || continue
-            cp "$f" "dist/debug/fr3velora-debug-${DATE}.apk"
-          done
-          for f in app/build/outputs/apk/release/*.apk; do
-            [ -e "$f" ] || continue
-            cp "$f" "dist/release/fr3velora-release-${DATE}.apk"
-          done
+          mkdir -p dist
+          APK_SRC=$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n1 || true)
+          [ -n "$APK_SRC" ] || { echo "::error::APK hasil build tidak ditemukan."; exit 1; }
+          cp "$APK_SRC" "dist/fr3velora-${DATE}.apk"
           echo "DATE=$DATE" >> "$GITHUB_ENV"
-          ls -la dist/debug dist/release
+          ls -la dist
 
-      - name: Upload Debug APK (artifact)
+      - name: Upload APK (artifact)
         uses: actions/upload-artifact@v4
         with:
-          name: fr3velora-debug
-          path: dist/debug/*.apk
-          retention-days: 14
-
-      - name: Upload Release APK (artifact)
-        uses: actions/upload-artifact@v4
-        with:
-          name: fr3velora-release
-          path: dist/release/*.apk
+          name: fr3velora-apk
+          path: dist/fr3velora-*.apk
           retention-days: 14
 
       - name: Upload APK ke GitHub Releases
@@ -181,8 +166,5 @@ jobs:
             echo "Release $TAG sudah ada — akan ditimpa APK-nya."
           fi
 
-          for f in dist/debug/*.apk dist/release/*.apk; do
-            [ -e "$f" ] || continue
-            echo "Upload: $(basename "$f") ($(du -h "$f" | cut -f1))"
-            gh release upload "$TAG" "$f" --repo "$REPO" --clobber
-          done
+          echo "Upload: fr3velora-${DATE}.apk"
+          gh release upload "$TAG" "dist/fr3velora-${DATE}.apk" --repo "$REPO" --clobber
