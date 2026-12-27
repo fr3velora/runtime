@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pixel-stepped woodland sprout / leaf twig emblem (monochrome for Android status bar) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Central woody stem -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11,10h2v10h-2zM9,20h6v2h-6z" />
+    <!-- Left pixel leaf -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,6h5v2h2v4h-2v2h-3v-2h-2v-6zM6,8v4h3v-2h-1v-2h-2z" />
+    <!-- Right pixel leaf -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M15,4h5v6h-2v2h-3v-2h-2v-4h2v-2zM16,6v2h-1v2h3v-4h-2z" />
+</vector>
